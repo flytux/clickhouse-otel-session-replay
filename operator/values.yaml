@@ -1,0 +1,13 @@
+controller:
+  watchNamespaces:
+    - monitoring
+
+webhook:
+  enable: false
+
+certManager:
+  enable: false
+
+metrics:
+  enable: true
+  secure: false

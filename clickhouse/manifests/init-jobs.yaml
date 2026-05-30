@@ -1,0 +1,466 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: clickhouse-init
+spec:
+  backoffLimit: 6
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: init
+          image: clickhouse/clickhouse-server:25.12
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              primary_host="otel-clickhouse-0-0-0.otel-clickhouse-headless"
+              cluster_name="default"
+              database="otel"
+
+              clickhouse() {
+                clickhouse-client --host "$primary_host" --user default --password clickhouse "$@"
+              }
+
+              exists_table() {
+                clickhouse --query "EXISTS TABLE ${database}.$1"
+              }
+
+              until clickhouse --query "SELECT 1" >/dev/null 2>&1; do
+                sleep 2
+              done
+
+              until expected="$(clickhouse --query "SELECT uniqExact(host_name) FROM system.clusters WHERE cluster = '${cluster_name}'" 2>/dev/null)" && \
+                actual="$(clickhouse --query "SELECT count() FROM clusterAllReplicas('${cluster_name}', system.one) SETTINGS skip_unavailable_shards = 1" 2>/dev/null)" && \
+                [ "$expected" -gt 0 ] && \
+                [ "$actual" = "$expected" ]; do
+                sleep 2
+              done
+
+              clickhouse --query "CREATE DATABASE IF NOT EXISTS ${database} ON CLUSTER ${cluster_name}"
+
+              for spec in \
+                "otel_logs:rand()" \
+                "otel_metrics_exponential_histogram:rand()" \
+                "otel_metrics_gauge:rand()" \
+                "otel_metrics_histogram:rand()" \
+                "otel_metrics_sum:rand()" \
+                "otel_metrics_summary:rand()" \
+                "otel_traces:rand()" \
+                "otel_traces_trace_id_ts:cityHash64(TraceId)"
+              do
+                table="${spec%%:*}"
+                local_table="${table}_local"
+
+                if [ "$(exists_table "$table")" = "1" ] && [ "$(exists_table "$local_table")" = "0" ]; then
+                  clickhouse --query "RENAME TABLE ${database}.${table} TO ${database}.${local_table} ON CLUSTER ${cluster_name}"
+                fi
+              done
+
+              clickhouse --multiquery <<SQL
+              CREATE TABLE IF NOT EXISTS ${database}.otel_logs_local
+              ON CLUSTER ${cluster_name}
+              (
+                  Timestamp DateTime64(9) CODEC(Delta(8), ZSTD(1)),
+                  TimestampTime DateTime DEFAULT toDateTime(Timestamp),
+                  TraceId String CODEC(ZSTD(1)),
+                  SpanId String CODEC(ZSTD(1)),
+                  TraceFlags UInt8,
+                  SeverityText LowCardinality(String) CODEC(ZSTD(1)),
+                  SeverityNumber UInt8,
+                  ServiceName LowCardinality(String) CODEC(ZSTD(1)),
+                  Body String CODEC(ZSTD(1)),
+                  ResourceSchemaUrl LowCardinality(String) CODEC(ZSTD(1)),
+                  ResourceAttributes Map(LowCardinality(String), String) CODEC(ZSTD(1)),
+                  ScopeSchemaUrl LowCardinality(String) CODEC(ZSTD(1)),
+                  ScopeName String CODEC(ZSTD(1)),
+                  ScopeVersion LowCardinality(String) CODEC(ZSTD(1)),
+                  ScopeAttributes Map(LowCardinality(String), String) CODEC(ZSTD(1)),
+                  LogAttributes Map(LowCardinality(String), String) CODEC(ZSTD(1)),
+                  EventName String CODEC(ZSTD(1)),
+                  "__otel_materialized_k8s.cluster.name" LowCardinality(String) MATERIALIZED ResourceAttributes['k8s.cluster.name'] CODEC(ZSTD(1)),
+                  "__otel_materialized_k8s.container.name" LowCardinality(String) MATERIALIZED ResourceAttributes['k8s.container.name'] CODEC(ZSTD(1)),
+                  "__otel_materialized_k8s.deployment.name" LowCardinality(String) MATERIALIZED ResourceAttributes['k8s.deployment.name'] CODEC(ZSTD(1)),
+                  "__otel_materialized_k8s.namespace.name" LowCardinality(String) MATERIALIZED ResourceAttributes['k8s.namespace.name'] CODEC(ZSTD(1)),
+                  "__otel_materialized_k8s.node.name" LowCardinality(String) MATERIALIZED ResourceAttributes['k8s.node.name'] CODEC(ZSTD(1)),
+                  "__otel_materialized_k8s.pod.name" LowCardinality(String) MATERIALIZED ResourceAttributes['k8s.pod.name'] CODEC(ZSTD(1)),
+                  "__otel_materialized_k8s.pod.uid" LowCardinality(String) MATERIALIZED ResourceAttributes['k8s.pod.uid'] CODEC(ZSTD(1)),
+                  "__otel_materialized_deployment.environment.name" LowCardinality(String) MATERIALIZED ResourceAttributes['deployment.environment.name'] CODEC(ZSTD(1)),
+                  INDEX idx_trace_id TraceId TYPE bloom_filter(0.001) GRANULARITY 1,
+                  INDEX idx_res_attr_key mapKeys(ResourceAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
+                  INDEX idx_res_attr_value mapValues(ResourceAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
+                  INDEX idx_scope_attr_key mapKeys(ScopeAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
+                  INDEX idx_scope_attr_value mapValues(ScopeAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
+                  INDEX idx_log_attr_key mapKeys(LogAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
+                  INDEX idx_log_attr_value mapValues(LogAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
+                  INDEX idx_lower_body lower(Body) TYPE tokenbf_v1(32768, 3, 0) GRANULARITY 8
+              )
+              ENGINE = ReplicatedMergeTree()
+              PARTITION BY toDate(Timestamp)
+              ORDER BY (ServiceName, SeverityText, toUnixTimestamp(Timestamp), TraceId)
+              SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1;
+
+              CREATE TABLE IF NOT EXISTS ${database}.otel_sessions_local
+              ON CLUSTER ${cluster_name}
+              AS ${database}.otel_logs_local
+              ENGINE = ReplicatedMergeTree()
+              PARTITION BY toDate(Timestamp)
+              ORDER BY (ServiceName, SeverityText, toUnixTimestamp(Timestamp), TraceId)
+              SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1;
+
+              CREATE TABLE IF NOT EXISTS ${database}.hyperdx_sessions_local
+              ON CLUSTER ${cluster_name}
+              AS ${database}.otel_logs_local
+              ENGINE = ReplicatedMergeTree()
+              PARTITION BY toDate(TimestampTime)
+              ORDER BY (ServiceName, TimestampTime, Timestamp)
+              SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1;
+
+              CREATE TABLE IF NOT EXISTS ${database}.otel_traces_local
+              ON CLUSTER ${cluster_name}
+              (
+                  Timestamp DateTime64(9) CODEC(Delta, ZSTD(1)),
+                  TraceId String CODEC(ZSTD(1)),
+                  SpanId String CODEC(ZSTD(1)),
+                  ParentSpanId String CODEC(ZSTD(1)),
+                  TraceState String CODEC(ZSTD(1)),
+                  SpanName LowCardinality(String) CODEC(ZSTD(1)),
+                  SpanKind LowCardinality(String) CODEC(ZSTD(1)),
+                  ServiceName LowCardinality(String) CODEC(ZSTD(1)),
+                  ResourceAttributes Map(LowCardinality(String), String) CODEC(ZSTD(1)),
+                  ScopeName String CODEC(ZSTD(1)),
+                  ScopeVersion String CODEC(ZSTD(1)),
+                  SpanAttributes Map(LowCardinality(String), String) CODEC(ZSTD(1)),
+                  Duration UInt64 CODEC(ZSTD(1)),
+                  StatusCode LowCardinality(String) CODEC(ZSTD(1)),
+                  StatusMessage String CODEC(ZSTD(1)),
+                  Events Nested (
+                      Timestamp DateTime64(9),
+                      Name LowCardinality(String),
+                      Attributes Map(LowCardinality(String), String)
+                  ) CODEC(ZSTD(1)),
+                  Links Nested (
+                      TraceId String,
+                      SpanId String,
+                      TraceState String,
+                      Attributes Map(LowCardinality(String), String)
+                  ) CODEC(ZSTD(1)),
+                  INDEX idx_trace_id TraceId TYPE bloom_filter(0.001) GRANULARITY 1,
+                  INDEX idx_res_attr_key mapKeys(ResourceAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
+                  INDEX idx_res_attr_value mapValues(ResourceAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
+                  INDEX idx_span_attr_key mapKeys(SpanAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
+                  INDEX idx_span_attr_value mapValues(SpanAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
+                  INDEX idx_duration Duration TYPE minmax GRANULARITY 1
+              )
+              ENGINE = ReplicatedMergeTree()
+              PARTITION BY toDate(Timestamp)
+              ORDER BY (ServiceName, SpanName, toUnixTimestamp(Timestamp), TraceId)
+              SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1;
+
+              CREATE TABLE IF NOT EXISTS ${database}.otel_traces_trace_id_ts_local
+              ON CLUSTER ${cluster_name}
+              (
+                  TraceId String CODEC(ZSTD(1)),
+                  Start DateTime CODEC(Delta, ZSTD(1)),
+                  End DateTime CODEC(Delta, ZSTD(1)),
+                  INDEX idx_trace_id TraceId TYPE bloom_filter(0.01) GRANULARITY 1
+              )
+              ENGINE = ReplicatedMergeTree()
+              ORDER BY (TraceId, Start)
+              SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1;
+
+              CREATE TABLE IF NOT EXISTS ${database}.otel_metrics_gauge_local
+              ON CLUSTER ${cluster_name}
+              (
+                  ResourceAttributes Map(LowCardinality(String), String) CODEC(ZSTD(1)),
+                  ResourceSchemaUrl String CODEC(ZSTD(1)),
+                  ScopeName String CODEC(ZSTD(1)),
+                  ScopeVersion String CODEC(ZSTD(1)),
+                  ScopeAttributes Map(LowCardinality(String), String) CODEC(ZSTD(1)),
+                  ScopeDroppedAttrCount UInt32 CODEC(ZSTD(1)),
+                  ScopeSchemaUrl String CODEC(ZSTD(1)),
+                  ServiceName LowCardinality(String) CODEC(ZSTD(1)),
+                  MetricName String CODEC(ZSTD(1)),
+                  MetricDescription String CODEC(ZSTD(1)),
+                  MetricUnit String CODEC(ZSTD(1)),
+                  Attributes Map(LowCardinality(String), String) CODEC(ZSTD(1)),
+                  StartTimeUnix DateTime64(9) CODEC(Delta, ZSTD(1)),
+                  TimeUnix DateTime64(9) CODEC(Delta, ZSTD(1)),
+                  Value Float64 CODEC(ZSTD(1)),
+                  Flags UInt32 CODEC(ZSTD(1)),
+                  Exemplars Nested (
+                      FilteredAttributes Map(LowCardinality(String), String),
+                      TimeUnix DateTime64(9),
+                      Value Float64,
+                      SpanId String,
+                      TraceId String
+                  ) CODEC(ZSTD(1)),
+                  INDEX idx_res_attr_key mapKeys(ResourceAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
+                  INDEX idx_res_attr_value mapValues(ResourceAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
+                  INDEX idx_scope_attr_key mapKeys(ScopeAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
+                  INDEX idx_scope_attr_value mapValues(ScopeAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
+                  INDEX idx_attr_key mapKeys(Attributes) TYPE bloom_filter(0.01) GRANULARITY 1,
+                  INDEX idx_attr_value mapValues(Attributes) TYPE bloom_filter(0.01) GRANULARITY 1
+              )
+              ENGINE = ReplicatedMergeTree()
+              PARTITION BY toDate(TimeUnix)
+              ORDER BY (ServiceName, MetricName, Attributes, toUnixTimestamp64Nano(TimeUnix))
+              SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1;
+
+              CREATE TABLE IF NOT EXISTS ${database}.otel_metrics_sum_local
+              ON CLUSTER ${cluster_name}
+              (
+                  ResourceAttributes Map(LowCardinality(String), String) CODEC(ZSTD(1)),
+                  ResourceSchemaUrl String CODEC(ZSTD(1)),
+                  ScopeName String CODEC(ZSTD(1)),
+                  ScopeVersion String CODEC(ZSTD(1)),
+                  ScopeAttributes Map(LowCardinality(String), String) CODEC(ZSTD(1)),
+                  ScopeDroppedAttrCount UInt32 CODEC(ZSTD(1)),
+                  ScopeSchemaUrl String CODEC(ZSTD(1)),
+                  ServiceName LowCardinality(String) CODEC(ZSTD(1)),
+                  MetricName String CODEC(ZSTD(1)),
+                  MetricDescription String CODEC(ZSTD(1)),
+                  MetricUnit String CODEC(ZSTD(1)),
+                  Attributes Map(LowCardinality(String), String) CODEC(ZSTD(1)),
+                  StartTimeUnix DateTime64(9) CODEC(Delta, ZSTD(1)),
+                  TimeUnix DateTime64(9) CODEC(Delta, ZSTD(1)),
+                  Value Float64 CODEC(ZSTD(1)),
+                  Flags UInt32 CODEC(ZSTD(1)),
+                  Exemplars Nested (
+                      FilteredAttributes Map(LowCardinality(String), String),
+                      TimeUnix DateTime64(9),
+                      Value Float64,
+                      SpanId String,
+                      TraceId String
+                  ) CODEC(ZSTD(1)),
+                  AggregationTemporality Int32 CODEC(ZSTD(1)),
+                  IsMonotonic Bool CODEC(Delta, ZSTD(1)),
+                  INDEX idx_res_attr_key mapKeys(ResourceAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
+                  INDEX idx_res_attr_value mapValues(ResourceAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
+                  INDEX idx_scope_attr_key mapKeys(ScopeAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
+                  INDEX idx_scope_attr_value mapValues(ScopeAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
+                  INDEX idx_attr_key mapKeys(Attributes) TYPE bloom_filter(0.01) GRANULARITY 1,
+                  INDEX idx_attr_value mapValues(Attributes) TYPE bloom_filter(0.01) GRANULARITY 1
+              )
+              ENGINE = ReplicatedMergeTree()
+              PARTITION BY toDate(TimeUnix)
+              ORDER BY (ServiceName, MetricName, Attributes, toUnixTimestamp64Nano(TimeUnix))
+              SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1;
+
+              CREATE TABLE IF NOT EXISTS ${database}.otel_metrics_summary_local
+              ON CLUSTER ${cluster_name}
+              (
+                  ResourceAttributes Map(LowCardinality(String), String) CODEC(ZSTD(1)),
+                  ResourceSchemaUrl String CODEC(ZSTD(1)),
+                  ScopeName String CODEC(ZSTD(1)),
+                  ScopeVersion String CODEC(ZSTD(1)),
+                  ScopeAttributes Map(LowCardinality(String), String) CODEC(ZSTD(1)),
+                  ScopeDroppedAttrCount UInt32 CODEC(ZSTD(1)),
+                  ScopeSchemaUrl String CODEC(ZSTD(1)),
+                  ServiceName LowCardinality(String) CODEC(ZSTD(1)),
+                  MetricName String CODEC(ZSTD(1)),
+                  MetricDescription String CODEC(ZSTD(1)),
+                  MetricUnit String CODEC(ZSTD(1)),
+                  Attributes Map(LowCardinality(String), String) CODEC(ZSTD(1)),
+                  StartTimeUnix DateTime64(9) CODEC(Delta, ZSTD(1)),
+                  TimeUnix DateTime64(9) CODEC(Delta, ZSTD(1)),
+                  Count UInt64 CODEC(Delta, ZSTD(1)),
+                  Sum Float64 CODEC(ZSTD(1)),
+                  ValueAtQuantiles Nested (
+                      Quantile Float64,
+                      Value Float64
+                  ) CODEC(ZSTD(1)),
+                  Flags UInt32 CODEC(ZSTD(1)),
+                  INDEX idx_res_attr_key mapKeys(ResourceAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
+                  INDEX idx_res_attr_value mapValues(ResourceAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
+                  INDEX idx_scope_attr_key mapKeys(ScopeAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
+                  INDEX idx_scope_attr_value mapValues(ScopeAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
+                  INDEX idx_attr_key mapKeys(Attributes) TYPE bloom_filter(0.01) GRANULARITY 1,
+                  INDEX idx_attr_value mapValues(Attributes) TYPE bloom_filter(0.01) GRANULARITY 1
+              )
+              ENGINE = ReplicatedMergeTree()
+              PARTITION BY toDate(TimeUnix)
+              ORDER BY (ServiceName, MetricName, Attributes, toUnixTimestamp64Nano(TimeUnix))
+              SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1;
+
+              CREATE TABLE IF NOT EXISTS ${database}.otel_metrics_histogram_local
+              ON CLUSTER ${cluster_name}
+              (
+                  ResourceAttributes Map(LowCardinality(String), String) CODEC(ZSTD(1)),
+                  ResourceSchemaUrl String CODEC(ZSTD(1)),
+                  ScopeName String CODEC(ZSTD(1)),
+                  ScopeVersion String CODEC(ZSTD(1)),
+                  ScopeAttributes Map(LowCardinality(String), String) CODEC(ZSTD(1)),
+                  ScopeDroppedAttrCount UInt32 CODEC(ZSTD(1)),
+                  ScopeSchemaUrl String CODEC(ZSTD(1)),
+                  ServiceName LowCardinality(String) CODEC(ZSTD(1)),
+                  MetricName String CODEC(ZSTD(1)),
+                  MetricDescription String CODEC(ZSTD(1)),
+                  MetricUnit String CODEC(ZSTD(1)),
+                  Attributes Map(LowCardinality(String), String) CODEC(ZSTD(1)),
+                  StartTimeUnix DateTime64(9) CODEC(Delta, ZSTD(1)),
+                  TimeUnix DateTime64(9) CODEC(Delta, ZSTD(1)),
+                  Count UInt64 CODEC(Delta, ZSTD(1)),
+                  Sum Float64 CODEC(ZSTD(1)),
+                  BucketCounts Array(UInt64) CODEC(ZSTD(1)),
+                  ExplicitBounds Array(Float64) CODEC(ZSTD(1)),
+                  Exemplars Nested (
+                      FilteredAttributes Map(LowCardinality(String), String),
+                      TimeUnix DateTime64(9),
+                      Value Float64,
+                      SpanId String,
+                      TraceId String
+                  ) CODEC(ZSTD(1)),
+                  Flags UInt32 CODEC(ZSTD(1)),
+                  Min Float64 CODEC(ZSTD(1)),
+                  Max Float64 CODEC(ZSTD(1)),
+                  AggregationTemporality Int32 CODEC(ZSTD(1)),
+                  INDEX idx_res_attr_key mapKeys(ResourceAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
+                  INDEX idx_res_attr_value mapValues(ResourceAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
+                  INDEX idx_scope_attr_key mapKeys(ScopeAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
+                  INDEX idx_scope_attr_value mapValues(ScopeAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
+                  INDEX idx_attr_key mapKeys(Attributes) TYPE bloom_filter(0.01) GRANULARITY 1,
+                  INDEX idx_attr_value mapValues(Attributes) TYPE bloom_filter(0.01) GRANULARITY 1
+              )
+              ENGINE = ReplicatedMergeTree()
+              PARTITION BY toDate(TimeUnix)
+              ORDER BY (ServiceName, MetricName, Attributes, toUnixTimestamp64Nano(TimeUnix))
+              SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1;
+
+              CREATE TABLE IF NOT EXISTS ${database}.otel_metrics_exponential_histogram_local
+              ON CLUSTER ${cluster_name}
+              (
+                  ResourceAttributes Map(LowCardinality(String), String) CODEC(ZSTD(1)),
+                  ResourceSchemaUrl String CODEC(ZSTD(1)),
+                  ScopeName String CODEC(ZSTD(1)),
+                  ScopeVersion String CODEC(ZSTD(1)),
+                  ScopeAttributes Map(LowCardinality(String), String) CODEC(ZSTD(1)),
+                  ScopeDroppedAttrCount UInt32 CODEC(ZSTD(1)),
+                  ScopeSchemaUrl String CODEC(ZSTD(1)),
+                  ServiceName LowCardinality(String) CODEC(ZSTD(1)),
+                  MetricName String CODEC(ZSTD(1)),
+                  MetricDescription String CODEC(ZSTD(1)),
+                  MetricUnit String CODEC(ZSTD(1)),
+                  Attributes Map(LowCardinality(String), String) CODEC(ZSTD(1)),
+                  StartTimeUnix DateTime64(9) CODEC(Delta, ZSTD(1)),
+                  TimeUnix DateTime64(9) CODEC(Delta, ZSTD(1)),
+                  Count UInt64 CODEC(Delta, ZSTD(1)),
+                  Sum Float64 CODEC(ZSTD(1)),
+                  Scale Int32 CODEC(ZSTD(1)),
+                  ZeroCount UInt64 CODEC(ZSTD(1)),
+                  PositiveOffset Int32 CODEC(ZSTD(1)),
+                  PositiveBucketCounts Array(UInt64) CODEC(ZSTD(1)),
+                  NegativeOffset Int32 CODEC(ZSTD(1)),
+                  NegativeBucketCounts Array(UInt64) CODEC(ZSTD(1)),
+                  Exemplars Nested (
+                      FilteredAttributes Map(LowCardinality(String), String),
+                      TimeUnix DateTime64(9),
+                      Value Float64,
+                      SpanId String,
+                      TraceId String
+                  ) CODEC(ZSTD(1)),
+                  Flags UInt32 CODEC(ZSTD(1)),
+                  Min Float64 CODEC(ZSTD(1)),
+                  Max Float64 CODEC(ZSTD(1)),
+                  AggregationTemporality Int32 CODEC(ZSTD(1)),
+                  INDEX idx_res_attr_key mapKeys(ResourceAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
+                  INDEX idx_res_attr_value mapValues(ResourceAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
+                  INDEX idx_scope_attr_key mapKeys(ScopeAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
+                  INDEX idx_scope_attr_value mapValues(ScopeAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
+                  INDEX idx_attr_key mapKeys(Attributes) TYPE bloom_filter(0.01) GRANULARITY 1,
+                  INDEX idx_attr_value mapValues(Attributes) TYPE bloom_filter(0.01) GRANULARITY 1
+              )
+              ENGINE = ReplicatedMergeTree()
+              PARTITION BY toDate(TimeUnix)
+              ORDER BY (ServiceName, MetricName, Attributes, toUnixTimestamp64Nano(TimeUnix))
+              SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1;
+
+              CREATE TABLE IF NOT EXISTS ${database}.otel_logs
+              ON CLUSTER ${cluster_name}
+              AS ${database}.otel_logs_local
+              ENGINE = Distributed(${cluster_name}, ${database}, otel_logs_local, rand());
+
+              CREATE TABLE IF NOT EXISTS ${database}.otel_sessions
+              ON CLUSTER ${cluster_name}
+              AS ${database}.otel_sessions_local
+              ENGINE = Distributed(${cluster_name}, ${database}, otel_sessions_local, rand());
+
+              CREATE TABLE IF NOT EXISTS ${database}.hyperdx_sessions
+              ON CLUSTER ${cluster_name}
+              AS ${database}.hyperdx_sessions_local
+              ENGINE = Distributed(${cluster_name}, ${database}, hyperdx_sessions_local, rand());
+
+              CREATE TABLE IF NOT EXISTS ${database}.otel_traces
+              ON CLUSTER ${cluster_name}
+              AS ${database}.otel_traces_local
+              ENGINE = Distributed(${cluster_name}, ${database}, otel_traces_local, rand());
+
+              CREATE TABLE IF NOT EXISTS ${database}.otel_traces_trace_id_ts
+              ON CLUSTER ${cluster_name}
+              AS ${database}.otel_traces_trace_id_ts_local
+              ENGINE = Distributed(${cluster_name}, ${database}, otel_traces_trace_id_ts_local, cityHash64(TraceId));
+
+              CREATE TABLE IF NOT EXISTS ${database}.otel_metrics_gauge
+              ON CLUSTER ${cluster_name}
+              AS ${database}.otel_metrics_gauge_local
+              ENGINE = Distributed(${cluster_name}, ${database}, otel_metrics_gauge_local, rand());
+
+              CREATE TABLE IF NOT EXISTS ${database}.otel_metrics_sum
+              ON CLUSTER ${cluster_name}
+              AS ${database}.otel_metrics_sum_local
+              ENGINE = Distributed(${cluster_name}, ${database}, otel_metrics_sum_local, rand());
+
+              CREATE TABLE IF NOT EXISTS ${database}.otel_metrics_summary
+              ON CLUSTER ${cluster_name}
+              AS ${database}.otel_metrics_summary_local
+              ENGINE = Distributed(${cluster_name}, ${database}, otel_metrics_summary_local, rand());
+
+              CREATE TABLE IF NOT EXISTS ${database}.otel_metrics_histogram
+              ON CLUSTER ${cluster_name}
+              AS ${database}.otel_metrics_histogram_local
+              ENGINE = Distributed(${cluster_name}, ${database}, otel_metrics_histogram_local, rand());
+
+              CREATE TABLE IF NOT EXISTS ${database}.otel_metrics_exponential_histogram
+              ON CLUSTER ${cluster_name}
+              AS ${database}.otel_metrics_exponential_histogram_local
+              ENGINE = Distributed(${cluster_name}, ${database}, otel_metrics_exponential_histogram_local, rand());
+              SQL
+
+              clickhouse --query "ALTER TABLE ${database}.otel_logs_local ON CLUSTER ${cluster_name} ADD COLUMN IF NOT EXISTS TimestampTime DateTime DEFAULT toDateTime(Timestamp) AFTER Timestamp"
+              clickhouse --query "ALTER TABLE ${database}.otel_logs ON CLUSTER ${cluster_name} ADD COLUMN IF NOT EXISTS TimestampTime DateTime DEFAULT toDateTime(Timestamp) AFTER Timestamp"
+              clickhouse --query "ALTER TABLE ${database}.otel_sessions_local ON CLUSTER ${cluster_name} ADD COLUMN IF NOT EXISTS TimestampTime DateTime DEFAULT toDateTime(Timestamp) AFTER Timestamp"
+              clickhouse --query "ALTER TABLE ${database}.otel_sessions ON CLUSTER ${cluster_name} ADD COLUMN IF NOT EXISTS TimestampTime DateTime DEFAULT toDateTime(Timestamp) AFTER Timestamp"
+              clickhouse --query "ALTER TABLE ${database}.hyperdx_sessions_local ON CLUSTER ${cluster_name} ADD COLUMN IF NOT EXISTS TimestampTime DateTime DEFAULT toDateTime(Timestamp) AFTER Timestamp"
+              clickhouse --query "ALTER TABLE ${database}.hyperdx_sessions ON CLUSTER ${cluster_name} ADD COLUMN IF NOT EXISTS TimestampTime DateTime DEFAULT toDateTime(Timestamp) AFTER Timestamp"
+
+              for local_table in \
+                "otel_logs_local" \
+                "otel_sessions_local" \
+                "hyperdx_sessions_local" \
+                "otel_metrics_exponential_histogram_local" \
+                "otel_metrics_gauge_local" \
+                "otel_metrics_histogram_local" \
+                "otel_metrics_sum_local" \
+                "otel_metrics_summary_local" \
+                "otel_traces_local" \
+                "otel_traces_trace_id_ts_local"
+              do
+                clickhouse --query "ALTER TABLE ${database}.${local_table} ON CLUSTER ${cluster_name} MODIFY SETTING storage_policy = 'hot_to_cold'"
+              done
+
+              if [ "$(exists_table "otel_traces_local")" = "1" ] && \
+                [ "$(exists_table "otel_traces_trace_id_ts_local")" = "1" ] && \
+                [ "$(exists_table "otel_traces_trace_id_ts_mv")" = "0" ]; then
+                clickhouse --query "
+                  CREATE MATERIALIZED VIEW IF NOT EXISTS ${database}.otel_traces_trace_id_ts_mv
+                  ON CLUSTER ${cluster_name}
+                  TO ${database}.otel_traces_trace_id_ts_local
+                  AS SELECT
+                      TraceId,
+                      min(Timestamp) AS Start,
+                      max(Timestamp) AS End
+                  FROM ${database}.otel_traces_local
+                  WHERE TraceId != ''
+                  GROUP BY TraceId
+                "
+              fi

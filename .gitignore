@@ -1,0 +1,10 @@
+.env
+.tgz
+.tar
+.gz
+
+node_modules/
+dist/
+
+*.log
+

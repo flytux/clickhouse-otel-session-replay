@@ -1,0 +1,39 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: clickhouse-backup
+spec:
+  ttlSecondsAfterFinished: 300
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: clickhouse-backup
+          image: clickhouse/clickhouse-server:25.12
+          command:
+            - /bin/sh
+            - /opt/clickhouse-scripts/run-backup.sh
+          env:
+            - name: CLICKHOUSE_HOST
+              value: otel-clickhouse-0-0-0.otel-clickhouse-headless
+            - name: CLICKHOUSE_USER
+              value: default
+            - name: CLICKHOUSE_PASSWORD
+              value: clickhouse
+            - name: CLICKHOUSE_DATABASE
+              value: otel
+            - name: CLICKHOUSE_CLUSTER
+              value: default
+            - name: CLICKHOUSE_BACKUP_DISK
+              value: backups
+            - name: BACKUP_PREFIX
+              value: snapshots
+          volumeMounts:
+            - name: scripts
+              mountPath: /opt/clickhouse-scripts/run-backup.sh
+              subPath: run-backup.sh
+      volumes:
+        - name: scripts
+          configMap:
+            name: clickhouse-ops-scripts
+            defaultMode: 0755

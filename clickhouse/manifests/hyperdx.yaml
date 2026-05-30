@@ -1,0 +1,288 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: hyperdx-config
+data:
+  default-sources.json: |-
+    [
+      {
+        "name": "Logs",
+        "kind": "log",
+        "connection": "ClickHouse",
+        "from": {
+          "databaseName": "otel",
+          "tableName": "otel_logs"
+        },
+        "timestampValueExpression": "Timestamp",
+        "displayedTimestampValueExpression": "Timestamp",
+        "implicitColumnExpression": "Body",
+        "serviceNameExpression": "ServiceName",
+        "bodyExpression": "Body",
+        "eventAttributesExpression": "LogAttributes",
+        "resourceAttributesExpression": "ResourceAttributes",
+        "defaultTableSelectExpression": "Timestamp,ServiceName,SeverityText,Body",
+        "severityTextExpression": "SeverityText",
+        "traceIdExpression": "TraceId",
+        "spanIdExpression": "SpanId",
+        "traceSourceId": "Traces",
+        "sessionSourceId": "Sessions",
+        "metricSourceId": "Metrics"
+      },
+      {
+        "name": "Traces",
+        "kind": "trace",
+        "connection": "ClickHouse",
+        "from": {
+          "databaseName": "otel",
+          "tableName": "otel_traces"
+        },
+        "timestampValueExpression": "Timestamp",
+        "displayedTimestampValueExpression": "Timestamp",
+        "implicitColumnExpression": "SpanName",
+        "serviceNameExpression": "ServiceName",
+        "eventAttributesExpression": "SpanAttributes",
+        "resourceAttributesExpression": "ResourceAttributes",
+        "defaultTableSelectExpression": "Timestamp,ServiceName,StatusCode,round(Duration/1e6),SpanName",
+        "traceIdExpression": "TraceId",
+        "spanIdExpression": "SpanId",
+        "durationExpression": "Duration",
+        "durationPrecision": 9,
+        "parentSpanIdExpression": "ParentSpanId",
+        "spanNameExpression": "SpanName",
+        "statusCodeExpression": "StatusCode",
+        "statusMessageExpression": "StatusMessage",
+        "logSourceId": "Logs",
+        "sessionSourceId": "Sessions",
+        "metricSourceId": "Metrics"
+      },
+      {
+        "name": "Metrics",
+        "kind": "metric",
+        "connection": "ClickHouse",
+        "from": {
+          "databaseName": "otel",
+          "tableName": ""
+        },
+        "timestampValueExpression": "TimeUnix",
+        "resourceAttributesExpression": "ResourceAttributes",
+        "metricTables": {
+          "gauge": "otel_metrics_gauge",
+          "histogram": "otel_metrics_histogram",
+          "sum": "otel_metrics_sum"
+        },
+        "logSourceId": "Logs",
+        "traceSourceId": "Traces",
+        "sessionSourceId": "Sessions"
+      },
+      {
+        "name": "Sessions",
+        "kind": "session",
+        "disabled": false,
+        "connection": "ClickHouse",
+        "from": {
+          "databaseName": "otel",
+          "tableName": "hyperdx_sessions"
+        },
+        "timestampValueExpression": "TimestampTime",
+        "displayedTimestampValueExpression": "Timestamp",
+        "implicitColumnExpression": "Body",
+        "serviceNameExpression": "ServiceName",
+        "bodyExpression": "Body",
+        "eventAttributesExpression": "LogAttributes",
+        "resourceAttributesExpression": "ResourceAttributes",
+        "defaultTableSelectExpression": "Timestamp,ServiceName,SeverityText,Body",
+        "severityTextExpression": "SeverityText",
+        "traceIdExpression": "TraceId",
+        "spanIdExpression": "SpanId",
+        "traceSourceId": "Traces",
+        "logSourceId": "Logs",
+        "metricSourceId": "Metrics"
+      }
+    ]
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: hyperdx-mongo-data
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: hyperdx-mongo
+spec:
+  selector:
+    app: hyperdx-mongo
+  ports:
+    - name: mongo
+      port: 27017
+      targetPort: 27017
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hyperdx-mongo
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: hyperdx-mongo
+  template:
+    metadata:
+      labels:
+        app: hyperdx-mongo
+    spec:
+      containers:
+        - name: mongo
+          image: mongo:5.0.32-focal
+          ports:
+            - containerPort: 27017
+              name: mongo
+          readinessProbe:
+            tcpSocket:
+              port: 27017
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: 27017
+            initialDelaySeconds: 20
+            periodSeconds: 20
+          volumeMounts:
+            - name: mongo-data
+              mountPath: /data/db
+      volumes:
+        - name: mongo-data
+          persistentVolumeClaim:
+            claimName: hyperdx-mongo-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: hyperdx
+spec:
+  selector:
+    app: hyperdx
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+    - name: api
+      port: 8000
+      targetPort: 8000
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: hyperdx
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: hyperdx.local
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: hyperdx
+                port:
+                  number: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hyperdx
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: hyperdx
+  template:
+    metadata:
+      labels:
+        app: hyperdx
+    spec:
+      initContainers:
+        - name: wait-for-mongo
+          image: busybox:1.36
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              until nc -z hyperdx-mongo 27017; do
+                sleep 2
+              done
+      containers:
+        - name: hyperdx
+          image: docker.hyperdx.io/hyperdx/hyperdx:2
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              find /app/packages/common-utils/dist /app/packages/app/packages/common-utils/dist \
+                -type f -name '*.js' -exec sed -i 's/allow_experimental_analyzer:1/allow_experimental_analyzer:0/g' {} +
+              exec /bin/sh /etc/local/entry.sh
+          env:
+            - name: MONGO_URI
+              valueFrom:
+                secretKeyRef:
+                  name: observability-secrets
+                  key: hyperdx-mongo-uri
+            - name: EXPRESS_SESSION_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: observability-secrets
+                  key: hyperdx-session-secret
+            - name: DEFAULT_CONNECTIONS
+              valueFrom:
+                secretKeyRef:
+                  name: observability-secrets
+                  key: hyperdx-default-connections
+            - name: DEFAULT_SOURCES
+              valueFrom:
+                configMapKeyRef:
+                  name: hyperdx-config
+                  key: default-sources.json
+            - name: FRONTEND_URL
+              value: http://hyperdx.local
+            - name: HYPERDX_APP_URL
+              value: http://hyperdx.local
+            - name: HYPERDX_APP_PORT
+              value: "8080"
+            - name: HYPERDX_API_PORT
+              value: "8000"
+            - name: HYPERDX_OPAMP_PORT
+              value: "4320"
+            - name: SERVER_URL
+              value: http://127.0.0.1:8000
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://otel-collector:4318
+            - name: OTEL_SERVICE_NAME
+              value: hdx-oss-app
+            - name: USAGE_STATS_ENABLED
+              value: "false"
+          ports:
+            - containerPort: 8080
+              name: http
+            - containerPort: 8000
+              name: api
+            - containerPort: 4320
+              name: opamp
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 8080
+            initialDelaySeconds: 20
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /
+              port: 8080
+            initialDelaySeconds: 40
+            periodSeconds: 20

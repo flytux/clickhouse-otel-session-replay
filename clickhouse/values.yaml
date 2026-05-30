@@ -1,0 +1,61 @@
+imageTag: "25.12"
+
+clickhouse:
+  meta:
+    name: otel
+  spec:
+    shards: 2
+    replicas: 2
+    clusterDomain: cluster.local
+    dataVolumeClaimSpec:
+      resources:
+        requests:
+          storage: 20Gi
+    keeperClusterRef:
+      name: otel
+    settings:
+      defaultUserPassword:
+        passwordType: password
+        secret:
+          name: observability-secrets
+          key: clickhouse-password
+      extraConfig:
+        listen_host: 0.0.0.0
+        storage_configuration:
+          disks:
+            minio:
+              type: s3
+              endpoint: http://minio:9000/clickhouse/
+              access_key_id: observability
+              secret_access_key: observability123
+              use_path_style_url: 1
+              metadata_path: /var/lib/clickhouse/disks/minio/
+            backups:
+              type: s3_plain
+              endpoint: http://minio:9000/clickhouse-backups/
+              access_key_id: observability
+              secret_access_key: observability123
+              use_path_style_url: 1
+          policies:
+            hot_to_cold:
+              volumes:
+                hot:
+                  disk: default
+                cold:
+                  disk: minio
+              move_factor: 0.5
+        backups:
+          allowed_disk: backups
+        merge_tree:
+          storage_policy: hot_to_cold
+
+keeper:
+  meta:
+    name: otel
+  spec:
+    replicas: 3
+    clusterDomain: cluster.local
+    dataVolumeClaimSpec:
+      resources:
+        requests:
+          storage: 2Gi
