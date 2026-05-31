@@ -301,7 +301,10 @@ kustomize build --enable-helm . | kubectl apply -f -
   });
 
   HyperDX.setGlobalAttributes({
-    userId: 'example-user',
+    userId: '8d5f3f7a-2e10-4d5d-98a6-7ab3ad6f1c29',
+    userName: 'lucky-otter-8d5f3f7a',
+    userEmail: 'lucky-otter-8d5f3f7a@demo.local',
+    teamName: 'team-alpha',
     browserLanguage: navigator.language ?? '-',
     browserPlatform: navigator.userAgentData?.platform ?? navigator.platform ?? '-',
   });

@@ -163,13 +163,19 @@ data:
             grid-template-columns: 150px 1fr;
             gap: 10px 12px;
             font-size: 16px;
+            padding: 14px 16px;
+            border-radius: 12px;
+            background: rgba(15, 23, 42, 0.55);
           }
           .kv dt {
-            color: #93c5fd;
+            color: #bfdbfe;
+            font-weight: 700;
           }
           .kv dd {
             margin: 0;
             word-break: break-word;
+            color: #f8fafc;
+            font-weight: 600;
           }
         </style>
         <script src="/app-config.js"></script>
@@ -226,7 +232,7 @@ data:
 
           const state = {
             hyperdx: null,
-            userId: getOrCreateUserId(),
+            user: getOrCreateUserProfile(),
           };
 
           applySessionTheme('pending-session');
@@ -323,15 +329,49 @@ data:
             }
           }
 
-          function getOrCreateUserId() {
-            const key = 'dice-ui-user-id';
-            const existing = localStorage.getItem(key);
-            if (existing) {
-              return existing;
+          function getOrCreateUserProfile() {
+            const profileKey = 'dice-ui-user-profile';
+            const existingProfile = localStorage.getItem(profileKey);
+            if (existingProfile) {
+              try {
+                const parsed = JSON.parse(existingProfile);
+                if (
+                  typeof parsed?.userId === 'string' &&
+                  typeof parsed?.userName === 'string' &&
+                  typeof parsed?.userEmail === 'string' &&
+                  typeof parsed?.teamName === 'string'
+                ) {
+                  return parsed;
+                }
+              } catch (error) {
+                console.warn('dice-ui-user-profile-parse-failed', error);
+              }
             }
-            const generated = generateId();
-            localStorage.setItem(key, generated);
-            return generated;
+
+            const legacyUserIdKey = 'dice-ui-user-id';
+            const legacyUserId = localStorage.getItem(legacyUserIdKey);
+            const userId = legacyUserId || generateId();
+            const profile = buildRandomUserProfile(userId);
+            localStorage.setItem(profileKey, JSON.stringify(profile));
+            localStorage.setItem(legacyUserIdKey, userId);
+            return profile;
+          }
+
+          function buildRandomUserProfile(userId) {
+            const displayId = userId.slice(0, 8);
+            const adjectives = ['lucky', 'brave', 'calm', 'swift', 'bright', 'mellow'];
+            const nouns = ['otter', 'falcon', 'panda', 'lynx', 'badger', 'orca'];
+            const teams = ['alpha', 'beta', 'gamma', 'delta', 'omega', 'nova'];
+            const adjective = pickFromSeed(userId, adjectives, 0);
+            const noun = pickFromSeed(userId, nouns, 1);
+            const team = pickFromSeed(userId, teams, 2);
+            const userName = `${adjective}-${noun}-${displayId}`;
+            return {
+              userId,
+              userName,
+              userEmail: `${userName}@demo.local`,
+              teamName: `team-${team}`,
+            };
           }
 
           function generateId() {
@@ -353,8 +393,10 @@ data:
             const language = navigator.language ?? '-';
             const platform = navigator.userAgentData?.platform ?? navigator.platform ?? '-';
             return {
-              userId: state.userId,
-              userName: `browser-${state.userId.slice(0, 8)}`,
+              userId: state.user.userId,
+              userName: state.user.userName,
+              userEmail: state.user.userEmail,
+              teamName: state.user.teamName,
               browserLanguage: language,
               browserPlatform: platform,
               browserTimezone: Intl.DateTimeFormat().resolvedOptions().timeZone ?? '-',
@@ -365,7 +407,10 @@ data:
 
           function renderUserInfo() {
             const info = {
-              userId: state.userId,
+              userId: state.user.userId,
+              userName: state.user.userName,
+              userEmail: state.user.userEmail,
+              teamName: state.user.teamName,
               userAgent: navigator.userAgent,
               language: navigator.language ?? '-',
               platform: navigator.userAgentData?.platform ?? navigator.platform ?? '-',
@@ -428,6 +473,10 @@ data:
               hash = (hash * 31 + value.charCodeAt(index)) % 2147483647;
             }
             return hash;
+          }
+
+          function pickFromSeed(seed, values, salt) {
+            return values[hashString(`${seed}:${salt}`) % values.length];
           }
 
           function addLog(event, data) {
