@@ -48,6 +48,7 @@ data:
         "durationExpression": "Duration",
         "durationPrecision": 9,
         "parentSpanIdExpression": "ParentSpanId",
+        "spanKindExpression": "SpanKind",
         "spanNameExpression": "SpanName",
         "statusCodeExpression": "StatusCode",
         "statusMessageExpression": "StatusMessage",
